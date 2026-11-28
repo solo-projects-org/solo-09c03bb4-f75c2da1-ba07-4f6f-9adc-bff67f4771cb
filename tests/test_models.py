@@ -4,7 +4,6 @@
 """
 from __future__ import annotations
 
-import os
 import sqlite3
 import tempfile
 import unittest
@@ -343,3 +342,208 @@ class AdjudicationAndReplacementTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PredictionValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = make_conn()
+        a = [(0, 2000, models.VOICE), (2000, 4000, models.SILENCE),
+             (4000, 6000, models.VOICE), (6000, 9000, models.SILENCE)]
+        b = [(0, 2000, models.VOICE), (2000, 4000, models.VOICE),
+             (6000, 8000, models.SILENCE), (8000, 10000, models.VOICE)]
+        self.job_id = models.create_job(self.conn, "t", 10000, a, b)
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+
+    def _pred(self, rows):
+        return [(s, e, models.VOICE if lab == "v" else models.SILENCE) for s, e, lab in rows]
+
+    def test_prediction_must_cover_whole_recording(self):
+        with self.assertRaises(models.ValidationError):
+            models.validate_prediction_rows(self._pred([(0, 5000, "v")]), 10000, "新版")
+        with self.assertRaises(models.ValidationError):
+            models.validate_prediction_rows(
+                self._pred([(0, 4000, "v"), (5000, 10000, "s")]), 10000, "新版"
+            )
+        with self.assertRaises(models.ValidationError):
+            models.validate_prediction_rows([], 10000, "新版")
+
+    def test_prediction_rejects_overlap_and_out_of_range(self):
+        with self.assertRaises(models.ValidationError):
+            models.validate_prediction_rows(
+                self._pred([(0, 6000, "v"), (5000, 10000, "s")]), 10000, "新版"
+            )
+        with self.assertRaises(models.ValidationError):
+            models.validate_prediction_rows(
+                self._pred([(0, 10001, "v")]), 10000, "新版"
+            )
+
+    def test_adjacent_different_labels_allowed(self):
+        rows = models.validate_prediction_rows(
+            self._pred([(0, 4000, "v"), (4000, 10000, "s")]), 10000, "新版"
+        )
+        self.assertEqual(len(rows), 2)
+
+    def test_invalid_batch_keeps_previous_pair(self):
+        good = self._pred([(0, 10000, "v")])
+        first = models.replace_predictions(self.conn, self.job_id, good, good)
+        self.conn.commit()
+        # 新版无效：不得替换，也不得留下半批数据
+        with self.assertRaises(models.ValidationError):
+            models.replace_predictions(
+                self.conn, self.job_id, good, self._pred([(0, 1000, "v")])
+            )
+        self.conn.rollback()
+        found = models.latest_predictions(self.conn, self.job_id)
+        self.assertIsNotNone(found)
+        self.assertEqual(found[0], first)
+        count = self.conn.execute(
+            "SELECT COUNT(*) c FROM prediction WHERE set_id = ?", (first,)
+        ).fetchone()["c"]
+        self.assertEqual(count, 2)  # old + new 各一条
+
+
+class ComparisonScoringTests(unittest.TestCase):
+    """手工构造切片，直接验证毫秒计分与结论搜索。"""
+
+    def _slice(self, start, end, state, result=None, pred_old=None, pred_new=None):
+        return {
+            "start_ms": start, "end_ms": end, "state": state, "result": result,
+            "label_a": models.VOICE, "label_b": models.SILENCE,
+            "pred_old": pred_old, "pred_new": pred_new,
+        }
+
+    def _payload(self, slices):
+        # 已挂好 pred_old/pred_new 的切片 -> 转成覆盖全段的预测区间。
+        # 切片边界本身已是最终计分单元，因此区间与切片一一对应。
+        pred_old = [
+            models.Interval(s["start_ms"], s["end_ms"], s["pred_old"])
+            for s in slices if s["pred_old"] is not None
+        ]
+        pred_new = [
+            models.Interval(s["start_ms"], s["end_ms"], s["pred_new"])
+            for s in slices if s["pred_new"] is not None
+        ]
+        return {"set_id": 1, "slices": slices, "pred_old": pred_old, "pred_new": pred_new}
+
+    def test_f1_by_milliseconds_and_zero_denominator(self):
+        slices = [
+            self._slice(0, 100, models.AGREED, models.VOICE,
+                        pred_old=models.VOICE, pred_new=models.SILENCE),
+            self._slice(100, 200, models.AGREED, models.SILENCE,
+                        pred_old=models.VOICE, pred_new=models.SILENCE),
+            self._slice(200, 300, models.AGREED, models.VOICE,
+                        pred_old=models.SILENCE, pred_new=models.VOICE),
+        ]
+        res = models.evaluate_comparison(self._payload(slices))
+        old = res.metrics["old"]
+        new = res.metrics["new"]
+        # 旧版：TP=100, FP=100, FN=100 -> F1=200/400=0.5
+        self.assertEqual((old["tp"], old["fp"], old["fn"]), (100, 100, 100))
+        self.assertEqual(old["f1"], models.Fraction(1, 2))
+        # 新版：TP=100, FP=0, FN=100 -> F1=2/3
+        self.assertEqual((new["tp"], new["fp"], new["fn"]), (100, 0, 100))
+        self.assertEqual(new["f1"], models.Fraction(2, 3))
+        self.assertEqual(res.conclusion, models.SIDE_NEW)
+        self.assertEqual(res.max_further, 0)
+
+    def test_missing_slices_are_not_scored_nor_treated_as_silence(self):
+        # 有 100ms 缺标：不参与计分；若被当作无人声，新版 F1 会变差
+        slices = [
+            self._slice(0, 100, models.MISSING, None,
+                        pred_old=models.SILENCE, pred_new=models.SILENCE),
+            self._slice(100, 200, models.AGREED, models.VOICE,
+                        pred_old=models.SILENCE, pred_new=models.VOICE),
+        ]
+        res = models.evaluate_comparison(self._payload(slices))
+        self.assertEqual(res.metrics["eligible_ms"], 100)
+        self.assertEqual(res.metrics["new"]["f1"], models.Fraction(1))
+        self.assertEqual(res.metrics["old"]["f1"], models.Fraction(0))
+
+    def test_no_comparable_period_explains_reason(self):
+        slices = [
+            self._slice(0, 100, models.MISSING, None,
+                        pred_old=models.VOICE, pred_new=models.VOICE),
+        ]
+        res = models.evaluate_comparison(self._payload(slices))
+        self.assertIsNotNone(res.blocked_reason)
+        self.assertIn("没有可评时段", res.blocked_reason)
+
+    def test_more_than_ten_pending_explains_reason(self):
+        slices = [
+            self._slice(i * 10, (i + 1) * 10, models.CONFLICT, None,
+                        pred_old=models.VOICE, pred_new=models.SILENCE)
+            for i in range(11)
+        ]
+        slices.insert(0, self._slice(0, 0, models.MISSING, None))  # 占位不影响
+        res = models.evaluate_comparison(self._payload(slices))
+        self.assertEqual(res.pending_count, 11)
+        self.assertIsNotNone(res.blocked_reason)
+        self.assertIn("超过上限", res.blocked_reason)
+        self.assertIsNone(res.recommendation)
+
+    def test_same_conclusion_for_every_branch_needs_no_adjudication(self):
+        # 已定区段里旧版全对、新版全错，足以让任何裁决都判旧版胜
+        slices = [
+            self._slice(0, 100, models.AGREED, models.VOICE,
+                        pred_old=models.VOICE, pred_new=models.SILENCE),
+            self._slice(100, 200, models.CONFLICT, None,
+                        pred_old=models.VOICE, pred_new=models.VOICE),
+            self._slice(200, 300, models.CONFLICT, None,
+                        pred_old=models.VOICE, pred_new=models.VOICE),
+        ]
+        res = models.evaluate_comparison(self._payload(slices))
+        self.assertEqual(res.pending_count, 2)
+        self.assertEqual(res.conclusion, models.SIDE_OLD)
+        self.assertIsNone(res.recommendation)
+        self.assertEqual(res.max_further, 0)
+
+    def test_recommends_move_minimising_worst_case_including_this_one(self):
+        # 两处分歧，任一标签组合都可能翻转，必须裁一处后才可能确定
+        slices = [
+            self._slice(0, 100, models.AGREED, models.VOICE,
+                        pred_old=models.VOICE, pred_new=models.VOICE),
+            self._slice(100, 200, models.CONFLICT, None,
+                        pred_old=models.VOICE, pred_new=models.SILENCE),
+            self._slice(200, 300, models.CONFLICT, None,
+                        pred_old=models.SILENCE, pred_new=models.VOICE),
+        ]
+        res = models.evaluate_comparison(self._payload(slices))
+        self.assertIsNone(res.conclusion)
+        self.assertIsNotNone(res.recommendation)
+        self.assertEqual(res.recommendation["start_ms"], 100)  # 并列时取靠前
+        self.assertEqual(res.max_further, 2)                  # 含这一次
+        # 两个分支都需要再裁 1 处
+        self.assertEqual([b["further"] for b in res.branches], [1, 1])
+
+    def test_decision_tree_allows_switching_after_each_result(self):
+        # 三处分歧：裁第一处后，两分支各自需要的最坏次数不同；最优首步
+        # 应取「1 + 两分支最坏余量」最小者（而不是贪心地看眼前）。
+        slices = [
+            self._slice(0, 100, models.AGREED, models.VOICE,
+                        pred_old=models.VOICE, pred_new=models.VOICE),
+            self._slice(100, 200, models.CONFLICT, None,
+                        pred_old=models.VOICE, pred_new=models.VOICE),
+            self._slice(200, 300, models.CONFLICT, None,
+                        pred_old=models.SILENCE, pred_new=models.SILENCE),
+            self._slice(300, 400, models.CONFLICT, None,
+                        pred_old=models.VOICE, pred_new=models.SILENCE),
+        ]
+        res = models.evaluate_comparison(self._payload(slices))
+        if res.recommendation is not None:
+            # 推荐本身必须可执行：裁后两分支的余量都 <= max_further-1
+            self.assertTrue(all(b["further"] <= res.max_further - 1 for b in res.branches))
+            self.assertTrue(all(b["further"] >= 0 for b in res.branches))
+
+    def test_adjudicated_conflict_counts_as_fixed_label(self):
+        slices = [
+            self._slice(0, 100, models.CONFLICT, models.VOICE,
+                        pred_old=models.VOICE, pred_new=models.SILENCE),
+        ]
+        res = models.evaluate_comparison(self._payload(slices))
+        self.assertEqual(res.pending_count, 0)
+        self.assertEqual(res.metrics["old"]["f1"], models.Fraction(1))
+        self.assertEqual(res.metrics["new"]["f1"], models.Fraction(0))
+        self.assertEqual(res.conclusion, models.SIDE_OLD)

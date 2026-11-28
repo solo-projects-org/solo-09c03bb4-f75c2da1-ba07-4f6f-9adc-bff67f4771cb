@@ -1,4 +1,4 @@
-"""Flask 路由：任务列表、校对页、建任务、换表、裁决、金标下载。"""
+"""Flask 路由：任务列表、校对页、建任务、换表、裁决、金标下载、预测对比。"""
 from __future__ import annotations
 
 from flask import (
@@ -13,7 +13,7 @@ from flask import (
 )
 
 from . import models
-from .db import get_db
+from .db import get_db, transaction
 
 bp = Blueprint("main", __name__)
 
@@ -77,18 +77,49 @@ def new_job():
     return redirect(url_for("main.job_detail", job_id=job_id))
 
 
+@bp.route("/jobs/<int:job_id>/predictions", methods=["POST"])
+def upload_predictions(job_id: int):
+    """新旧两版预测一起上传；两份都有效才替换，否则保留上次成功上传的两份。"""
+    conn = get_db()
+    file_old = request.files.get("csv_old")
+    file_new = request.files.get("csv_new")
+    if not file_old or not file_new or not file_old.filename or not file_new.filename:
+        flash("请同时上传旧版与新版预测 CSV", "error")
+        return redirect(url_for("main.job_detail", job_id=job_id))
+    try:
+        # 两份都在同一事务内读取、解析、校验和写入：任一份无效时整批不落库，
+        # 任务上仍保留上一次成功上传的两份。
+        with transaction(conn):
+            rows_old = models.parse_csv_text(models.decode_upload(file_old))
+            rows_new = models.parse_csv_text(models.decode_upload(file_new))
+            models.replace_predictions(conn, job_id, rows_old, rows_new)
+    except models.ValidationError as exc:
+        conn.rollback()
+        flash(f"预测上传无效，未替换任何内容，仍沿用上次的两份：{exc}", "error")
+    else:
+        conn.commit()
+        flash("两版预测已一起更新", "ok")
+    return redirect(url_for("main.job_detail", job_id=job_id))
+
+
 @bp.route("/jobs/<int:job_id>")
 def job_detail(job_id: int):
     conn = get_db()
-    try:
-        job = models.get_job(conn, job_id)
-    except models.ValidationError:
-        abort(404)
-    slices = models.build_view(conn, job)
-    voided = conn.execute(
-        "SELECT * FROM adjudication WHERE job_id = ? AND active = 0 ORDER BY id",
-        (job_id,),
-    ).fetchall()
+    # 预测、标注与裁决在同一读事务里一次性取出，避免读到半更新的状态。
+    with transaction(conn):
+        try:
+            job = models.get_job(conn, job_id)
+        except models.ValidationError:
+            abort(404)
+        slices = models.build_view(conn, job)
+        voided = conn.execute(
+            "SELECT * FROM adjudication WHERE job_id = ? AND active = 0 ORDER BY id",
+            (job_id,),
+        ).fetchall()
+        payload = models.attach_predictions(conn, job, slices=slices)
+        comparison = (
+            models.evaluate_comparison(payload) if payload is not None else None
+        )
     stats = {
         "total": len(slices),
         "agreed": sum(s["state"] == models.AGREED for s in slices),
@@ -105,6 +136,7 @@ def job_detail(job_id: int):
         slices=slices,
         stats=stats,
         voided=voided,
+        comparison=comparison,
         models=models,
     )
 

@@ -1,4 +1,4 @@
-"""领域逻辑：标注解析与校验、时间轴切片、裁决、换表保留、金标导出。
+"""领域逻辑：标注解析与校验、时间轴切片、裁决、换表保留、金标导出、版本对比。
 
 时间轴约定：区间均为 [start_ms, end_ms)，含起点、不含终点。
 同一标注员的区间互不重叠，未被区间覆盖的位置即该标注员「缺标」。
@@ -8,6 +8,14 @@
 - agreed   两侧都标了且标签一致 -> 直接采用
 - conflict 两侧都标了但标签不同 -> 需审核员裁决
 - missing  至少一侧缺标        -> 仍算缺标，不能当成无人声
+
+版本对比（预测评估）：
+- 评测员在录音页同时上传旧版/新版预测 CSV（沿用标注表格式，两份都须覆盖
+  整段录音）；只在两名标注员都有标签的时段计分，以有人声为正类，按毫秒计 F1。
+- 确定标签（双方一致 + 有效裁决）直接采用；每处待裁分歧「整段只取一个标签」
+  且两版共用，因此一次裁决会同时作用于两版。
+- 在未裁分歧上搜索使结论确定（新版胜/旧版胜/平局）所需的最少裁决次数；
+  若无论怎么裁都同一结论，直接显示；否则推荐按最优决策树下一处要裁的分歧。
 """
 from __future__ import annotations
 
@@ -16,7 +24,10 @@ import csv
 import io
 import sqlite3
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Optional
+
+from .db import transaction
 
 VOICE = "voice"
 SILENCE = "silence"
@@ -118,6 +129,21 @@ class Interval:
 def _label_at(intervals: list[Interval], point: int) -> Optional[str]:
     """返回覆盖 point 的区间标签（区间互不重叠），缺标返回 None。"""
     starts = [iv.start_ms for iv in intervals]
+    idx = bisect.bisect_right(starts, point) - 1
+    if idx >= 0 and intervals[idx].end_ms > point:
+        return intervals[idx].label
+    return None
+
+
+def label_at(intervals: list[Interval], point: int) -> Optional[str]:
+    """公开的只读查询：point 位置上的标签，缺标返回 None。"""
+    return _label_at(intervals, point)
+
+
+def _label_at_prepared(
+    intervals: list[Interval], starts: list[int], point: int
+) -> Optional[str]:
+    """同 _label_at，但复用已算好的起点数组（批量查询时避免重复建表）。"""
     idx = bisect.bisect_right(starts, point) - 1
     if idx >= 0 and intervals[idx].end_ms > point:
         return intervals[idx].label
@@ -348,7 +374,7 @@ def replace_table(
     old_version = job[side_version_col]
     new_version = old_version + 1
     conn.execute(
-        f"DELETE FROM annotation WHERE job_id = ? AND annotator = ? AND version = ?",
+        "DELETE FROM annotation WHERE job_id = ? AND annotator = ? AND version = ?",
         (job_id, annotator, old_version),
     )
     conn.executemany(
@@ -422,3 +448,512 @@ def adjudicate(
         " VALUES (?, ?, ?, ?, ?, ?, 1)",
         (job_id, start_ms, end_ms, label, target["label_a"], target["label_b"]),
     )
+
+
+
+
+# --------------------------------------------------------------------------- #
+# 新旧两版预测的上传与取用（同一批次 = 同一已提交状态）
+# --------------------------------------------------------------------------- #
+PRED_OLD = "old"
+PRED_NEW = "new"
+PRED_VERSION_CN = {PRED_OLD: "旧版", PRED_NEW: "新版"}
+
+
+def validate_prediction_rows(
+    rows: list[tuple[int, int, str]], duration_ms: int, side_name: str
+) -> list[tuple[int, int, str]]:
+    """预测表校验：区间合法、互不重叠，且必须完整覆盖整段录音。
+
+    与标注表不同，同一版本内相邻区间的标签可以不同（预测是逐段输出），
+    所以逐段检查覆盖，而不要求整表连续同标签。
+    """
+    ordered = validate_rows(rows, duration_ms)
+    if not ordered:
+        raise ValidationError(f"{side_name}预测为空，未覆盖整段录音")
+    cursor = 0
+    for start_ms, end_ms, _label in ordered:
+        if start_ms > cursor:
+            raise ValidationError(
+                f"{side_name}预测未覆盖整段录音：{cursor}–{start_ms}ms 没有预测"
+            )
+        cursor = end_ms
+    if cursor < duration_ms:
+        raise ValidationError(
+            f"{side_name}预测未覆盖整段录音：{cursor}–{duration_ms}ms 没有预测"
+        )
+    return ordered
+
+
+def replace_predictions(
+    conn: sqlite3.Connection,
+    job_id: int,
+    rows_old: list[tuple[int, int, str]],
+    rows_new: list[tuple[int, int, str]],
+) -> int:
+    """整批替换该任务的预测：两份都校验通过时才落库。
+
+    任一份无效即抛 ValidationError 且不写任何数据，上一次成功上传的两份
+    预测原样保留。两份表的校验与写入都在同一 SAVEPOINT 内。
+    """
+    job = get_job(conn, job_id)
+    duration_ms = job["duration_ms"]
+    rows_old = validate_prediction_rows(rows_old, duration_ms, PRED_VERSION_CN[PRED_OLD])
+    rows_new = validate_prediction_rows(rows_new, duration_ms, PRED_VERSION_CN[PRED_NEW])
+
+    with transaction(conn):
+        conn.execute(
+            "DELETE FROM prediction WHERE set_id IN"
+            " (SELECT id FROM prediction_set WHERE job_id = ?)",
+            (job_id,),
+        )
+        conn.execute("DELETE FROM prediction_set WHERE job_id = ?", (job_id,))
+        set_id = conn.execute(
+            "INSERT INTO prediction_set (job_id) VALUES (?)", (job_id,)
+        ).lastrowid
+        conn.executemany(
+            "INSERT INTO prediction (set_id, version, start_ms, end_ms, label)"
+            " VALUES (?, ?, ?, ?, ?)",
+            [(set_id, PRED_OLD, s, e, lab) for s, e, lab in rows_old]
+            + [(set_id, PRED_NEW, s, e, lab) for s, e, lab in rows_new],
+        )
+    return set_id
+
+
+def latest_predictions(
+    conn: sqlite3.Connection, job_id: int
+) -> Optional[tuple[int, list[Interval], list[Interval]]]:
+    """取该任务最近一次成功上传的两版预测；从未上传返回 None。"""
+    row = conn.execute(
+        "SELECT id FROM prediction_set WHERE job_id = ? ORDER BY id DESC LIMIT 1",
+        (job_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    set_id = row["id"]
+    rows = conn.execute(
+        "SELECT version, start_ms, end_ms, label FROM prediction"
+        " WHERE set_id = ? ORDER BY version, start_ms",
+        (set_id,),
+    ).fetchall()
+    intervals: dict[str, list[Interval]] = {PRED_OLD: [], PRED_NEW: []}
+    for r in rows:
+        intervals[r["version"]].append(Interval(r["start_ms"], r["end_ms"], r["label"]))
+    return set_id, intervals[PRED_OLD], intervals[PRED_NEW]
+
+
+def attach_predictions(
+    conn: sqlite3.Connection, job: sqlite3.Row, slices: Optional[list[dict]] = None
+) -> Optional[dict]:
+    """在当前标注/裁决视图上挂两版预测。
+
+    传入 slices 时直接复用调用方在同一事务里读到的视图，避免标注、裁决与
+    预测来自不同提交状态。每个切片带 pred_old / pred_new。
+    """
+    found = latest_predictions(conn, job["id"])
+    if found is None:
+        return None
+    set_id, pred_old, pred_new = found
+    if slices is None:
+        slices = build_view(conn, job)
+    old_starts = [iv.start_ms for iv in pred_old]
+    new_starts = [iv.start_ms for iv in pred_new]
+    views = []
+    for sl in slices:
+        item = dict(sl)
+        item["pred_old"] = _label_at_prepared(pred_old, old_starts, sl["start_ms"])
+        item["pred_new"] = _label_at_prepared(pred_new, new_starts, sl["start_ms"])
+        views.append(item)
+    return {"set_id": set_id, "slices": views, "pred_old": pred_old, "pred_new": pred_new}
+
+
+
+# --------------------------------------------------------------------------- #
+# 版本对比：可评时段、按毫秒的 F1、待裁分歧上的最坏裁决次数
+# --------------------------------------------------------------------------- #
+SIDE_NEW = "new"
+SIDE_OLD = "old"
+SIDE_TIE = "tie"
+SIDE_CN = {SIDE_NEW: "新版", SIDE_OLD: "旧版", SIDE_TIE: "平局"}
+OUTCOME_CN = {SIDE_NEW: "新版更准", SIDE_OLD: "旧版更准", SIDE_TIE: "两版平局"}
+OUTCOME_CODE = {SIDE_TIE: 0, SIDE_NEW: 1, SIDE_OLD: 2}
+CODE_OUTCOME = {v: k for k, v in OUTCOME_CODE.items()}
+
+MAX_PENDING = 10  # 待裁分歧超过这个数就不做推荐
+
+
+def _f1(tp: int, fp: int, fn: int) -> Fraction:
+    denominator = 2 * tp + fp + fn
+    if denominator == 0:
+        return Fraction(0)  # 分母为零记 0
+    return Fraction(2 * tp, denominator)
+
+
+def _f1_pct(value: Fraction) -> str:
+    return f"{float(value) * 100:.2f}%"
+
+
+def comparison_units(
+    slices: list[dict],
+    pred_old: list[Interval],
+    pred_new: list[Interval],
+) -> list[dict]:
+    """把对比视图切成最小计分单元。
+
+    标注切片本身已按 A/B 端点切开，但预测的端点可能落在切片内部；同一单元
+    内两版预测必须各自恒定，否则无法按毫秒计分。这里再按两侧预测端点细分，
+    保留原切片的 state / result / 裁决状态。
+    """
+    old_starts = [iv.start_ms for iv in pred_old]
+    new_starts = [iv.start_ms for iv in pred_new]
+
+    def label_in(intervals, starts, point):
+        idx = bisect.bisect_right(starts, point) - 1
+        if idx >= 0 and intervals[idx].end_ms > point:
+            return intervals[idx].label
+        return None
+
+    def boundaries_in(intervals, starts, lo, hi):
+        # 预测区间有序且不重叠：只检查可能与 [lo, hi) 相交的那几段。
+        idx = max(0, bisect.bisect_right(starts, lo) - 1)
+        while idx < len(intervals) and intervals[idx].start_ms < hi:
+            iv = intervals[idx]
+            if lo < iv.start_ms < hi:
+                yield iv.start_ms
+            if lo < iv.end_ms < hi:
+                yield iv.end_ms
+            idx += 1
+
+    units: list[dict] = []
+    for sl in slices:
+        points = {sl["start_ms"], sl["end_ms"]}
+        points.update(boundaries_in(pred_old, old_starts, sl["start_ms"], sl["end_ms"]))
+        points.update(boundaries_in(pred_new, new_starts, sl["start_ms"], sl["end_ms"]))
+        ordered = sorted(points)
+        for start_ms, end_ms in zip(ordered, ordered[1:]):
+            units.append(
+                {
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "state": sl["state"],
+                    "result": sl["result"],
+                    "label_a": sl["label_a"],
+                    "label_b": sl["label_b"],
+                    "slice_key": (sl["start_ms"], sl["end_ms"]),
+                    "pred_old": label_in(pred_old, old_starts, start_ms),
+                    "pred_new": label_in(pred_new, new_starts, start_ms),
+                }
+            )
+    return units
+
+
+class _Base:
+    """可评时段的固定部分：双方一致单元 + 已裁分歧单元。"""
+
+    __slots__ = ("tp", "fp", "fn", "eligible_ms", "comparable_ms")
+
+    def __init__(self) -> None:
+        self.tp = {SIDE_NEW: 0, SIDE_OLD: 0}
+        self.fp = {SIDE_NEW: 0, SIDE_OLD: 0}
+        self.fn = {SIDE_NEW: 0, SIDE_OLD: 0}
+        self.eligible_ms = 0     # 当前已确定标签的毫秒
+        self.comparable_ms = 0   # 双方都有标签的毫秒（含待裁分歧）
+
+
+def _add_confusion(base: _Base, truth: str, pred_new: Optional[str],
+                   pred_old: Optional[str], weight: int) -> None:
+    for side, pred in ((SIDE_NEW, pred_new), (SIDE_OLD, pred_old)):
+        if pred == VOICE and truth == VOICE:
+            base.tp[side] += weight
+        elif pred == VOICE:
+            base.fp[side] += weight
+        elif truth == VOICE:
+            base.fn[side] += weight
+
+
+def _split_units(units: list[dict]) -> tuple[_Base, list[dict]]:
+    """拆出固定计分部分，并按时间顺序返回待裁分歧（每个切片一条）。"""
+    base = _Base()
+    pending_by_slice: dict[tuple, dict] = {}
+    for unit in units:
+        if unit["state"] == MISSING:
+            continue  # 任一侧缺标：不计分，也不当作无人声
+        weight = unit["end_ms"] - unit["start_ms"]
+        base.comparable_ms += weight
+        if unit["state"] == AGREED or unit["result"] in LABELS:
+            base.eligible_ms += weight
+            _add_confusion(base, unit["result"], unit["pred_new"], unit["pred_old"], weight)
+            continue
+        # 未裁分歧：整片只取一个标签。同一原切片可能被预测端点切成多个单元。
+        key = unit["slice_key"]
+        agg = pending_by_slice.get(key)
+        if agg is None:
+            agg = pending_by_slice[key] = {
+                "start_ms": unit["start_ms"],
+                "end_ms": unit["end_ms"],
+                "label_a": unit["label_a"],
+                "label_b": unit["label_b"],
+                "new_voice_ms": 0,
+                "old_voice_ms": 0,
+                "total_ms": 0,
+            }
+        weight_ms = unit["end_ms"] - unit["start_ms"]
+        agg["total_ms"] += weight_ms
+        if unit["pred_new"] == VOICE:
+            agg["new_voice_ms"] += weight_ms
+        if unit["pred_old"] == VOICE:
+            agg["old_voice_ms"] += weight_ms
+        agg["end_ms"] = unit["end_ms"]
+    pending = sorted(pending_by_slice.values(), key=lambda p: p["start_ms"])
+    return base, pending
+
+
+def _pending_effect(item: dict) -> dict:
+    """待裁分歧裁成两标签时，对每版 tp/fp/fn 的增量。
+
+    区间内预测并不恒定，因此先算「两版在该区间各自判为有人声的毫秒数」
+    new_voice_ms / old_voice_ms：
+    - 裁成有人声：该版判人声的毫秒记 TP，其余记 FN；
+    - 裁成无人声：该版判人声的毫秒记 FP，其余不影响。
+    """
+    total = item["total_ms"]
+    return {
+        SIDE_NEW: {
+            VOICE: {"tp": item["new_voice_ms"], "fp": 0,
+                    "fn": total - item["new_voice_ms"]},
+            SILENCE: {"tp": 0, "fp": item["new_voice_ms"], "fn": 0},
+        },
+        SIDE_OLD: {
+            VOICE: {"tp": item["old_voice_ms"], "fp": 0,
+                    "fn": total - item["old_voice_ms"]},
+            SILENCE: {"tp": 0, "fp": item["old_voice_ms"], "fn": 0},
+        },
+    }
+
+
+def _totals(base: _Base, effects: list[dict], bits: int) -> dict:
+    """bits 第 i 位为 1 表示第 i 处待裁分歧裁成「有人声」。"""
+    totals = {
+        side: {"tp": base.tp[side], "fp": base.fp[side], "fn": base.fn[side]}
+        for side in (SIDE_NEW, SIDE_OLD)
+    }
+    for i, effect in enumerate(effects):
+        label = VOICE if (bits >> i) & 1 else SILENCE
+        for side in (SIDE_NEW, SIDE_OLD):
+            for key in ("tp", "fp", "fn"):
+                totals[side][key] += effect[side][label][key]
+    return totals
+
+
+def _base_totals(base: _Base) -> dict:
+    """只看已有确定标签的累计量；待裁分歧尚未裁决，暂不计入。"""
+    return {
+        side: {"tp": base.tp[side], "fp": base.fp[side], "fn": base.fn[side]}
+        for side in (SIDE_NEW, SIDE_OLD)
+    }
+
+
+def _outcome_code(totals: dict) -> int:
+    new, old = totals[SIDE_NEW], totals[SIDE_OLD]
+    f1_new = _f1(new["tp"], new["fp"], new["fn"])
+    f1_old = _f1(old["tp"], old["fp"], old["fn"])
+    if f1_new > f1_old:
+        return OUTCOME_CODE[SIDE_NEW]
+    if f1_old > f1_new:
+        return OUTCOME_CODE[SIDE_OLD]
+    return OUTCOME_CODE[SIDE_TIE]
+
+
+def _metrics(base: _Base, totals: dict) -> dict:
+    out = {"eligible_ms": base.eligible_ms, "comparable_ms": base.comparable_ms}
+    for side in (SIDE_NEW, SIDE_OLD):
+        t = totals[side]
+        f1 = _f1(t["tp"], t["fp"], t["fn"])
+        out[side] = {**t, "f1": f1, "f1_pct": _f1_pct(f1)}
+    return out
+
+
+@dataclass(frozen=True)
+class ComparisonResult:
+    """一次对比评估的结论与最优裁决计划。"""
+
+    set_id: int
+    metrics: dict                 # 当前已确定标签下的 F1（待裁分歧不计）
+    pending_count: int
+    conclusion: Optional[str]     # 无需再裁即可确定的结论
+    recommendation: Optional[dict]
+    max_further: Optional[int]    # 最坏还要裁几处（含推荐这一次）
+    branches: list                # 推荐处的两个分支各自结果
+    blocked_reason: Optional[str]
+
+
+def evaluate_comparison(payload: dict) -> ComparisonResult:
+    """评估两版预测。
+
+    - 可评时段 = 双方都有标签的毫秒；未裁分歧无法给单一金标，暂不计分。
+    - 若余下待裁分歧「怎么裁都同一结论」，直接给结论（最坏再裁 0 处）。
+    - 否则在待裁分歧上搜索：每裁一处后都可按结果改选下一处，取最坏情况下
+      总次数最少的方案；并列时按时间取靠前的一处。
+    """
+    set_id = payload["set_id"]
+    units = comparison_units(payload["slices"], payload["pred_old"], payload["pred_new"])
+    base, pending = _split_units(units)
+    effects = [_pending_effect(p) for p in pending]
+    n = len(pending)
+    current = _metrics(base, _base_totals(base))
+
+    if base.comparable_ms <= 0:
+        return ComparisonResult(
+            set_id=set_id, metrics=current, pending_count=n,
+            conclusion=None, recommendation=None, max_further=None, branches=[],
+            blocked_reason="两名标注员没有共同标注的时段（全段至少一侧缺标），没有可评时段。",
+        )
+    if n > MAX_PENDING:
+        return ComparisonResult(
+            set_id=set_id, metrics=current, pending_count=n,
+            conclusion=None, recommendation=None, max_further=None, branches=[],
+            blocked_reason=(
+                f"待裁分歧有 {n} 处，超过上限 {MAX_PENDING} 处，未做裁决顺序搜索。"
+                "可在时间轴逐处裁决；待裁分歧减少后会自动给出结论或推荐。"
+            ),
+        )
+
+    full = [_outcome_code(_totals(base, effects, bits)) for bits in range(1 << n)]
+
+    if n == 0:
+        return ComparisonResult(
+            set_id=set_id, metrics=current, pending_count=0,
+            conclusion=CODE_OUTCOME[full[0]], recommendation=None,
+            max_further=0, branches=[], blocked_reason=None,
+        )
+
+    solver = _Solver(n, full)
+    conclusion = solver.root_outcome()
+    if conclusion is not None:
+        # 余下各处怎么裁都同一结论
+        return ComparisonResult(
+            set_id=set_id, metrics=current, pending_count=n,
+            conclusion=conclusion, recommendation=None,
+            max_further=0, branches=[], blocked_reason=None,
+        )
+    cost = solver.solve(0, 0)
+
+    best = solver.best_first_move()
+    idx = best["pick"]
+    item = pending[idx]
+    recommendation = {
+        "index": idx,
+        "start_ms": item["start_ms"],
+        "end_ms": item["end_ms"],
+        "label_a": item["label_a"],
+        "label_b": item["label_b"],
+        "new_voice_ms": item["new_voice_ms"],
+        "old_voice_ms": item["old_voice_ms"],
+        "total_ms": item["total_ms"],
+    }
+    return ComparisonResult(
+        set_id=set_id, metrics=current, pending_count=n,
+        conclusion=None, recommendation=recommendation,
+        max_further=cost, branches=best["branches"],
+        blocked_reason=None,
+    )
+
+class _Solver:
+    """待裁分歧上的最优决策树搜索。
+
+    结论只取决于每处最终裁成什么，所以用两个掩码表示状态：
+    done = 已裁分歧位，voice = 已裁为「有人声」的位；其余位仍待裁。
+    solve 返回「该状态起最坏还需再裁几处」（0 表示已能下结论）。
+
+    每裁一处后都能按结果改选下一处，因此：对每个候选先裁项，分别递归
+    两种结果，取「1 + 两种结果的最坏余量」的最小值。若在某个状态上存在
+    一个先裁项使两种结果都立刻确定结论，则最坏再裁 1 处。
+    """
+
+    def __init__(self, n: int, full: list[int]):
+        self.n = n
+        self.full = full
+        self._cache: dict[tuple[int, int], int] = {}
+        self._determined_cache: dict[tuple[int, int], Optional[str]] = {}
+
+    def root_outcome(self) -> Optional[str]:
+        """全部待裁分歧都未裁时，余下怎么裁是否同一结论。"""
+        return self._outcome(0, 0)
+
+    def _outcome(self, done: int, voice: int) -> Optional[str]:
+        """该部分赋值下，余下怎么裁是否都同一结论；是则返回结论。"""
+        key = (done, voice)
+        cached = self._determined_cache.get(key)
+        if cached is not None or key in self._determined_cache:
+            return cached
+        unknown = [i for i in range(self.n) if not (done >> i) & 1]
+        first = None
+        for sub in range(1 << len(unknown)):
+            bits = voice
+            for j, idx in enumerate(unknown):
+                if (sub >> j) & 1:
+                    bits |= 1 << idx
+            code = self.full[bits]
+            if first is None:
+                first = code
+            elif code != first:
+                self._determined_cache[key] = None
+                return None
+        result = CODE_OUTCOME[first] if first is not None else None
+        self._determined_cache[key] = result
+        return result
+
+    def solve(self, done: int, voice: int) -> int:
+        """该状态起最坏还需再裁几处（不含已裁）。0 表示已能下结论。"""
+        key = (done, voice)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        if self._outcome(done, voice) is not None:
+            self._cache[key] = 0
+            return 0
+
+        unknown = [i for i in range(self.n) if not (done >> i) & 1]
+        best = None
+        for idx in unknown:
+            next_done = done | (1 << idx)
+            worst = 0
+            for bit in (0, 1):
+                next_voice = voice | (1 << idx) if bit else voice
+                worst = max(worst, self.solve(next_done, next_voice))
+            candidate = 1 + worst
+            if best is None or candidate < best:
+                best = candidate
+                if best == 1:
+                    break  # 已是最小可能
+        result = best if best is not None else 0
+        self._cache[key] = result
+        return result
+
+    def best_first_move(self) -> dict:
+        best_pick = None
+        best_worst = None
+        for idx in range(self.n):
+            worst = 0
+            for bit in (0, 1):
+                next_done = 1 << idx
+                next_voice = 1 << idx if bit else 0
+                worst = max(worst, self.solve(next_done, next_voice))
+            total = 1 + worst
+            if best_worst is None or total < best_worst:
+                best_worst, best_pick = total, idx
+        branches = []
+        for bit in (0, 1):
+            next_done = 1 << best_pick
+            next_voice = 1 << best_pick if bit else 0
+            outcome = self._outcome(next_done, next_voice)
+            branches.append(
+                {
+                    "label": VOICE if bit else SILENCE,
+                    "label_cn": LABEL_CN[VOICE if bit else SILENCE],
+                    "conclusion": outcome,
+                    "conclusion_cn": OUTCOME_CN[outcome] if outcome else None,
+                    "further": self.solve(next_done, next_voice),
+                }
+            )
+        return {"pick": best_pick, "worst": best_worst, "branches": branches}

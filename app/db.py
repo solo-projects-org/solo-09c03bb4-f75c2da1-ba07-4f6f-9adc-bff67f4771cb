@@ -1,13 +1,17 @@
 """SQLite 连接管理与建表。
 
-表结构见 schema.sql，核心表：
-- job           一次校对任务（一段录音），含时长与两侧标注版本号
-- annotation    标注区间（按 job + 标注员 A/B + 版本）
-- adjudication  审核员裁决（区间 + 裁决时的双侧原判快照，支持作废标记）
+核心表：
+- job             一次校对任务（一段录音），含时长与两侧标注版本号
+- annotation      标注区间（按 job + 标注员 A/B + 版本）
+- adjudication    审核员裁决（区间 + 裁决时的双侧原判快照，支持作废标记）
+- prediction_set  一次「新旧两版预测」上传批次（两份 CSV 同批提交，失败整批回滚）
+- prediction      该批次内 old/new 两侧的预测区间
 """
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
+from typing import Iterator
 
 from flask import Flask, current_app, g
 
@@ -51,7 +55,44 @@ CREATE TABLE IF NOT EXISTS adjudication (
     voided_at   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_adjudication_job ON adjudication (job_id, active);
+
+-- 一次「新旧两版预测」上传：两份 CSV 必须同批有效；任一份无效则整批不落库，
+-- 任务上仍保留上一次成功上传的批次。
+CREATE TABLE IF NOT EXISTS prediction_set (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id      INTEGER NOT NULL REFERENCES job(id),
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_prediction_set_job ON prediction_set (job_id, id);
+
+-- version: 'old' = 旧版预测，'new' = 新版预测
+CREATE TABLE IF NOT EXISTS prediction (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    set_id      INTEGER NOT NULL REFERENCES prediction_set(id),
+    version     TEXT NOT NULL CHECK (version IN ('old', 'new')),
+    start_ms    INTEGER NOT NULL,
+    end_ms      INTEGER NOT NULL,
+    label       TEXT NOT NULL CHECK (label IN ('voice', 'silence'))
+);
+CREATE INDEX IF NOT EXISTS idx_prediction_set_version ON prediction (set_id, version);
 """
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """以 SAVEPOINT 提供「同一已提交状态」的读/写原子性。
+
+    嵌套在请求级事务中也安全；异常时回滚到进入点，不牵连更早的数据。
+    """
+    conn.execute("SAVEPOINT vad_txn")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK TO SAVEPOINT vad_txn")
+        conn.execute("RELEASE SAVEPOINT vad_txn")
+        raise
+    else:
+        conn.execute("RELEASE SAVEPOINT vad_txn")
 
 
 def get_db() -> sqlite3.Connection:

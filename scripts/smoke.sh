@@ -38,3 +38,15 @@ PY
 echo "== 金标在存在缺标时应被拒（302）"
 curl_s -o /dev/null -w "gold http=%{http_code} (期望 302)\n" "$BASE/jobs/1/gold.csv"
 echo "完成。打开 $BASE/jobs/1 可继续在网页上操作。"
+
+echo "== 同时上传新旧两版预测（两份都覆盖整段 10000ms）"
+curl_s -X POST "$BASE/jobs/1/predictions" \
+  -F "csv_old=@samples/pred_old.csv;type=text/csv" \
+  -F "csv_new=@samples/pred_new.csv;type=text/csv" -o /dev/null -w "predictions http=%{http_code}\n"
+curl_s "$BASE/jobs/1" | grep -oE "建议下一处裁决：\[[0-9]+, [0-9]+\)|结论：[^<]*|最坏还要裁 [0-9]+ 处" || true
+
+echo "== 一份无效（新版只覆盖一半）应整批拒绝并保留上次两份"
+curl_s -X POST "$BASE/jobs/1/predictions" \
+  -F "csv_old=@samples/pred_old.csv;type=text/csv" \
+  -F "csv_new=@samples/a_v1.csv;type=text/csv" -o /dev/null
+curl_s "$BASE/jobs/1" | grep -oE "预测上传无效[^<]*" || true

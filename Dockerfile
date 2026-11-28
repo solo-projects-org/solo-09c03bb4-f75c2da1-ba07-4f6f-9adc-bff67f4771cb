@@ -9,6 +9,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY samples ./samples
 COPY wsgi.py ./wsgi.py
 
 # SQLite 数据文件放在挂载卷里

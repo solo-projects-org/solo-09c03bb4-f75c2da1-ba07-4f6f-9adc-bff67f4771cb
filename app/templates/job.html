@@ -6,6 +6,115 @@
     <h2>任务 #{{ job.id }}：{{ job.name }}</h2>
     <a class="btn btn-small" href="{{ url_for('main.index') }}">← 返回列表</a>
   </div>
+</section>
+
+<section class="card">
+  <h3>新旧两版人声检测对比</h3>
+  <p class="muted">
+    同时上传旧版与新版预测 CSV（格式同标注表：<code>start_ms,end_ms,label</code>，label 为
+    「有人声/无人声」，首行可带表头）。两份都必须无重叠地覆盖整段录音
+    [0, {{ job.duration_ms }})。任一份无效则整批不替换，继续沿用上次的两份。
+  </p>
+  <form method="post" action="{{ url_for('main.upload_predictions', job_id=job.id) }}"
+        enctype="multipart/form-data" class="grid-form">
+    <label>旧版预测 CSV
+      <input type="file" name="csv_old" accept=".csv,text/csv" required>
+    </label>
+    <label>新版预测 CSV
+      <input type="file" name="csv_new" accept=".csv,text/csv" required>
+    </label>
+    <button type="submit" class="btn btn-primary">一起上传并评估</button>
+  </form>
+
+  {% if comparison %}
+    <div class="compare-summary">
+      <p class="muted">
+        只统计两名标注员都给了标签的时段（缺标不计），以有人声为正类按毫秒计 F1；
+        待裁分歧在裁决前不计分。当前已确定标签 {{ comparison.metrics.eligible_ms }} ms
+        （双方都有标签的共 {{ comparison.metrics.comparable_ms }} ms）。
+      </p>
+      <table class="table">
+        <thead>
+          <tr><th>预测版本</th><th>TP (ms)</th><th>FP (ms)</th><th>FN (ms)</th><th>F1</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>旧版</td>
+            <td>{{ comparison.metrics.old.tp }}</td>
+            <td>{{ comparison.metrics.old.fp }}</td>
+            <td>{{ comparison.metrics.old.fn }}</td>
+            <td>{{ comparison.metrics.old.f1_pct }}</td>
+          </tr>
+          <tr>
+            <td>新版</td>
+            <td>{{ comparison.metrics.new.tp }}</td>
+            <td>{{ comparison.metrics.new.fp }}</td>
+            <td>{{ comparison.metrics.new.fn }}</td>
+            <td>{{ comparison.metrics.new.f1_pct }}</td>
+          </tr>
+        </tbody>
+      </table>
+
+      {% if comparison.blocked_reason %}
+        <div class="verdict verdict-blocked">
+          <b>暂不能比较：</b>{{ comparison.blocked_reason }}
+        </div>
+      {% elif comparison.conclusion %}
+        <div class="verdict verdict-done">
+          <b>结论：{{ models.OUTCOME_CN[comparison.conclusion] }}</b>
+          {% if comparison.pending_count > 0 %}
+            <span class="muted">
+              （余下 {{ comparison.pending_count }} 处待裁分歧无论怎么裁，都不改变这个结论，无需继续裁决。）
+            </span>
+          {% else %}
+            <span class="muted">（所有分歧都已裁决，结果确定。）</span>
+          {% endif %}
+        </div>
+      {% else %}
+        {% set rec = comparison.recommendation %}
+        <div class="verdict verdict-pending">
+          <p>
+            <b>还不能下结论，建议下一处裁决：[{{ rec.start_ms }}, {{ rec.end_ms }})</b>
+            <span class="muted">
+              （A 判 {{ models.LABEL_CN[rec.label_a] }} / B 判 {{ models.LABEL_CN[rec.label_b] }}；
+              当前待裁 {{ comparison.pending_count }} 处）
+            </span>
+          </p>
+          <p>
+            <b>最坏还要裁 {{ comparison.max_further }} 处</b>（含这一处）。
+            裁完这一处后，可按结果再选下一处，这样最坏情况下的次数最少。
+          </p>
+          <ul class="branch-list">
+            {% for branch in comparison.branches %}
+              <li>
+                若裁为「{{ branch.label_cn }}」：
+                {% if branch.conclusion %}
+                  结论直接确定 —— {{ branch.conclusion_cn }}（最坏再裁 0 处）
+                {% else %}
+                  仍需继续裁决，最坏再裁 {{ branch.further }} 处
+                {% endif %}
+              </li>
+            {% endfor %}
+          </ul>
+          <form method="post" action="{{ url_for('main.adjudicate', job_id=job.id) }}" class="adj-form">
+            <input type="hidden" name="start_ms" value="{{ rec.start_ms }}">
+            <input type="hidden" name="end_ms" value="{{ rec.end_ms }}">
+            <input type="hidden" name="version_a" value="{{ job.version_a }}">
+            <input type="hidden" name="version_b" value="{{ job.version_b }}">
+            <span class="adj-current">直接裁决这一处：</span>
+            <button name="label" value="voice" class="btn btn-small btn-voice">有人声</button>
+            <button name="label" value="silence" class="btn btn-small btn-silence">无人声</button>
+          </form>
+        </div>
+      {% endif %}
+    </div>
+  {% else %}
+    <p class="muted">尚未上传两版预测。上传后即可看到当前结论或推荐的下一处裁决。</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h3>统一时间轴与标注校对</h3>
   <p class="muted">
     录音时长 <b>{{ job.duration_ms }} ms</b>（全段 [0, {{ job.duration_ms }})）；
     当前表版本 A = <b>{{ job.version_a }}</b>，B = <b>{{ job.version_b }}</b>。

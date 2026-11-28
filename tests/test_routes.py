@@ -8,7 +8,7 @@ import io
 import tempfile
 import unittest
 
-from app import create_app, models
+from app import create_app
 
 
 def csv_upload(content: str):
@@ -154,3 +154,177 @@ class RouteFlowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+A_FULL = "start_ms,end_ms,label\n0,200,有人声\n200,400,无人声\n400,700,有人声\n700,1000,无人声\n"
+B_FULL = "start_ms,end_ms,label\n0,200,有人声\n200,400,有人声\n400,700,无人声\n700,1000,无人声\n"
+
+
+class PredictionRouteTests(unittest.TestCase):
+    def setUp(self):
+        self.db_path = tempfile.mktemp(suffix=".sqlite3")
+        self.app = create_app(self.db_path)
+        self.client = self.app.test_client()
+        self.client.post(
+            "/jobs/new",
+            data={
+                "name": "pred-test",
+                "duration_ms": "1000",
+                "csv_a": csv_upload(A_FULL),
+                "csv_b": csv_upload(B_FULL),
+            },
+            content_type="multipart/form-data",
+        )
+
+    def _upload(self, old: str, new: str, follow=True):
+        return self.client.post(
+            "/jobs/1/predictions",
+            data={"csv_old": csv_upload(old), "csv_new": csv_upload(new)},
+            content_type="multipart/form-data",
+            follow_redirects=follow,
+        )
+
+    def _stored(self):
+        with self.app.app_context():
+            from app.db import get_db
+            return get_db().execute(
+                "SELECT p.version, p.start_ms, p.end_ms, p.label FROM prediction p"
+                " JOIN prediction_set s ON s.id = p.set_id"
+                " WHERE s.job_id = 1 ORDER BY p.version, p.start_ms"
+            ).fetchall()
+
+    def test_upload_shows_evaluation_and_recommendation(self):
+        old = "0,200,有人声\n200,400,无人声\n400,700,有人声\n700,1000,无人声\n"
+        new = "0,200,有人声\n200,400,有人声\n400,700,有人声\n700,1000,无人声\n"
+        resp = self._upload(old, new)
+        html = resp.get_data(as_text=True)
+        self.assertIn("新旧两版人声检测对比", html)
+        self.assertIn("建议下一处裁决：[200, 400)", html)
+        self.assertIn("最坏还要裁 1 处", html)
+        self.assertIn("100.00%", html)
+
+    def test_reload_reevaluates_without_reupload_after_adjudication(self):
+        old = "0,200,有人声\n200,400,无人声\n400,700,有人声\n700,1000,无人声\n"
+        new = "0,200,有人声\n200,400,有人声\n400,700,有人声\n700,1000,无人声\n"
+        self._upload(old, new)
+        resp = self.client.post(
+            "/jobs/1/adjudicate",
+            data={"start_ms": "200", "end_ms": "400", "label": "voice",
+                  "version_a": "1", "version_b": "1"},
+            follow_redirects=True,
+        )
+        self.assertIn("结论：新版更准", resp.get_data(as_text=True))
+        # 刷新详情页仍是同一结论，且预测仍在
+        resp = self.client.get("/jobs/1")
+        self.assertIn("结论：新版更准", resp.get_data(as_text=True))
+        self.assertEqual(len(self._stored()), 8)  # 4 + 4 条预测区间
+
+    def test_invalid_pair_keeps_previous_pair_and_no_partial_write(self):
+        old = "0,200,有人声\n200,400,无人声\n400,700,有人声\n700,1000,无人声\n"
+        new = "0,200,有人声\n200,400,有人声\n400,700,有人声\n700,1000,无人声\n"
+        self._upload(old, new)
+        before = [tuple(r) for r in self._stored()]
+        # 旧版换成合法新内容、新版只覆盖一半 -> 整批拒绝
+        resp = self._upload(
+            "0,1000,无人声\n",
+            "0,500,有人声\n",  # 未覆盖 500-1000
+        )
+        html = resp.get_data(as_text=True)
+        self.assertIn("预测上传无效", html)
+        self.assertIn("仍沿用上次的两份", html)
+        self.assertEqual([tuple(r) for r in self._stored()], before)
+
+    def test_missing_one_file_keeps_previous_pair(self):
+        old = "0,1000,有人声\n"
+        self._upload(old, old)
+        before = [tuple(r) for r in self._stored()]
+        resp = self.client.post(
+            "/jobs/1/predictions",
+            data={"csv_old": csv_upload(old)},
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        self.assertIn("请同时上传旧版与新版", resp.get_data(as_text=True))
+        self.assertEqual([tuple(r) for r in self._stored()], before)
+
+    def test_without_predictions_page_still_renders(self):
+        resp = self.client.get("/jobs/1")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("尚未上传两版预测", resp.get_data(as_text=True))
+
+    def test_prediction_boundaries_split_slices_for_scoring(self):
+        # 标注一致块 0-400 有人声；预测在 200 处切换，必须在单元内分开计分。
+        a = "0,400,有人声\n400,1000,无人声\n"
+        b = "0,400,有人声\n400,1000,无人声\n"
+        self.client.post(
+            "/jobs/new",
+            data={"name": "split", "duration_ms": "1000",
+                  "csv_a": csv_upload(a), "csv_b": csv_upload(b)},
+            content_type="multipart/form-data",
+        )
+        old = "0,200,有人声\n200,400,无人声\n400,1000,无人声\n"
+        new = "0,400,有人声\n400,1000,无人声\n"
+        resp = self.client.post(
+            "/jobs/2/predictions",
+            data={"csv_old": csv_upload(old), "csv_new": csv_upload(new)},
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        html = resp.get_data(as_text=True)
+        # 旧版 TP=200, FN=200 -> F1=2·200/(2·200+0+200)=66.67%；新版 TP=400 -> 100%
+        self.assertIn("结论：新版更准", html)
+        self.assertIn("66.67%", html)
+        self.assertIn("100.00%", html)
+
+
+class PredictionConstraintTests(unittest.TestCase):
+    def setUp(self):
+        self.db_path = tempfile.mktemp(suffix=".sqlite3")
+        self.app = create_app(self.db_path)
+        self.client = self.app.test_client()
+
+    def test_no_comparable_period_message(self):
+        # A 与 B 完全没有交集：A 只标 0-400，B 只标 400-1000
+        a = "0,400,有人声\n"
+        b = "400,1000,无人声\n"
+        self.client.post(
+            "/jobs/new",
+            data={"name": "no-overlap", "duration_ms": "1000",
+                  "csv_a": csv_upload(a), "csv_b": csv_upload(b)},
+            content_type="multipart/form-data",
+        )
+        pred = "0,1000,有人声\n"
+        resp = self.client.post(
+            "/jobs/1/predictions",
+            data={"csv_old": csv_upload(pred), "csv_new": csv_upload(pred)},
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        self.assertIn("暂不能比较", resp.get_data(as_text=True))
+        self.assertIn("没有可评时段", resp.get_data(as_text=True))
+
+    def test_more_than_ten_pending_message(self):
+        # 11 处待裁分歧；双方都覆盖整段，便于预测上传
+        a_parts, b_parts = [], []
+        for i in range(11):
+            a_parts.append(f"{i * 100},{i * 100 + 100},有人声")
+            b_parts.append(f"{i * 100},{i * 100 + 100},无人声")
+        a = "start_ms,end_ms,label\n" + "\n".join(a_parts) + "\n"
+        b = "start_ms,end_ms,label\n" + "\n".join(b_parts) + "\n"
+        self.client.post(
+            "/jobs/new",
+            data={"name": "many", "duration_ms": "1100",
+                  "csv_a": csv_upload(a), "csv_b": csv_upload(b)},
+            content_type="multipart/form-data",
+        )
+        pred = "start_ms,end_ms,label\n0,1100,有人声\n"
+        resp = self.client.post(
+            "/jobs/1/predictions",
+            data={"csv_old": csv_upload(pred), "csv_new": csv_upload(pred)},
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        html = resp.get_data(as_text=True)
+        self.assertIn("暂不能比较", html)
+        self.assertIn("超过上限 10 处", html)
+        self.assertNotIn("建议下一处裁决", html)
