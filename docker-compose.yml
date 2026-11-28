@@ -1,0 +1,19 @@
+services:
+  web:
+    build: .
+    image: vad-review:latest
+    ports:
+      - "5000:5000"
+    environment:
+      VAD_DB: /app/data/vad.sqlite3
+      SECRET_KEY: change-me-in-production
+    volumes:
+      - vad_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  vad_data:

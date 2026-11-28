@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}任务 #{{ job.id }} · 人声标注校对{% endblock %}
+{% block content %}
+<section class="card">
+  <div class="card-head">
+    <h2>任务 #{{ job.id }}：{{ job.name }}</h2>
+    <a class="btn btn-small" href="{{ url_for('main.index') }}">← 返回列表</a>
+  </div>
+  <p class="muted">
+    录音时长 <b>{{ job.duration_ms }} ms</b>（全段 [0, {{ job.duration_ms }})）；
+    当前表版本 A = <b>{{ job.version_a }}</b>，B = <b>{{ job.version_b }}</b>。
+  </p>
+  <div class="stats">
+    <span class="stat">切片 {{ stats.total }}</span>
+    <span class="stat stat-agreed">双方一致 {{ stats.agreed }}</span>
+    <span class="stat stat-conflict">分歧 {{ stats.conflict }}，待裁 {{ stats.pending }}</span>
+    <span class="stat stat-missing">缺标 {{ stats.missing }}</span>
+    {% if stats.ready %}
+      <a class="btn btn-primary btn-small" href="{{ url_for('main.gold_download', job_id=job.id) }}">下载金标 CSV</a>
+    {% else %}
+      <span class="badge badge-no">全段确定后才可下载金标</span>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card">
+  <h3>更换某一名标注员的表</h3>
+  <p class="muted">
+    换表后：双方原判都没变的部分保留裁决；依据发生变化或新出现的分歧需重新裁决；
+    已作废裁决不会因为原判改回而恢复。无效的新表不会改动现有标注与裁决。
+  </p>
+  <div class="replace-row">
+    <form method="post" action="{{ url_for('main.replace_table', job_id=job.id) }}" enctype="multipart/form-data" class="inline-form">
+      <input type="hidden" name="annotator" value="A">
+      <input type="hidden" name="version_a" value="{{ job.version_a }}">
+      <input type="hidden" name="version_b" value="{{ job.version_b }}">
+      <b>替换 A 表：</b>
+      <input type="file" name="csv_new" accept=".csv,text/csv" required>
+      <button type="submit" class="btn btn-small">上传新 A 表</button>
+    </form>
+    <form method="post" action="{{ url_for('main.replace_table', job_id=job.id) }}" enctype="multipart/form-data" class="inline-form">
+      <input type="hidden" name="annotator" value="B">
+      <input type="hidden" name="version_a" value="{{ job.version_a }}">
+      <input type="hidden" name="version_b" value="{{ job.version_b }}">
+      <b>替换 B 表：</b>
+      <input type="file" name="csv_new" accept=".csv,text/csv" required>
+      <button type="submit" class="btn btn-small">上传新 B 表</button>
+    </form>
+  </div>
+</section>
+
+<section class="card">
+  <h3>统一时间轴（按时间排列）</h3>
+  <table class="table timeline">
+    <thead>
+      <tr>
+        <th>起 (ms)</th><th>止 (ms)</th><th>时长</th>
+        <th>标注员 A</th><th>标注员 B</th><th>状态</th><th>确定标签 / 裁决</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for s in slices %}
+      <tr class="row-{{ s.state }}">
+        <td>{{ s.start_ms }}</td>
+        <td>{{ s.end_ms }}</td>
+        <td>{{ s.end_ms - s.start_ms }}</td>
+        <td>
+          {% if s.label_a %}{{ models.LABEL_CN[s.label_a] }}{% else %}<span class="missing-tag">缺标</span>{% endif %}
+        </td>
+        <td>
+          {% if s.label_b %}{{ models.LABEL_CN[s.label_b] }}{% else %}<span class="missing-tag">缺标</span>{% endif %}
+        </td>
+        <td><span class="badge badge-{{ s.state }}">{{ models.STATE_CN[s.state] }}</span></td>
+        <td>
+          {% if s.state == 'agreed' %}
+            <b>{{ models.LABEL_CN[s.result] }}</b><span class="muted">（自动采用）</span>
+          {% elif s.state == 'missing' %}
+            <span class="missing-tag">缺标，无确定标签</span>
+          {% else %}
+            <form method="post" action="{{ url_for('main.adjudicate', job_id=job.id) }}" class="adj-form">
+              <input type="hidden" name="start_ms" value="{{ s.start_ms }}">
+              <input type="hidden" name="end_ms" value="{{ s.end_ms }}">
+              <input type="hidden" name="version_a" value="{{ job.version_a }}">
+              <input type="hidden" name="version_b" value="{{ job.version_b }}">
+              {% if s.result %}
+                <span class="adj-current">当前裁决：<b>{{ models.LABEL_CN[s.result] }}</b></span>
+              {% else %}
+                <span class="adj-current">待审核员裁决</span>
+              {% endif %}
+              <button name="label" value="voice" class="btn btn-small btn-voice">有人声</button>
+              <button name="label" value="silence" class="btn btn-small btn-silence">无人声</button>
+            </form>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h3>已作废裁决（不随原判改回而恢复）</h3>
+  {% if not voided %}
+    <p class="muted">暂无作废记录。</p>
+  {% else %}
+  <table class="table">
+    <thead><tr><th>区间</th><th>原裁决</th><th>原判依据 A/B</th><th>作废原因</th><th>作废时间</th></tr></thead>
+    <tbody>
+    {% for v in voided %}
+      <tr>
+        <td>[{{ v.start_ms }}, {{ v.end_ms }})</td>
+        <td>{{ models.LABEL_CN[v.label] }}</td>
+        <td>
+          {% if v.basis_a %}{{ models.LABEL_CN[v.basis_a] }}{% else %}缺标{% endif %}
+          /
+          {% if v.basis_b %}{{ models.LABEL_CN[v.basis_b] }}{% else %}缺标{% endif %}
+        </td>
+        <td>{{ v.void_reason or '-' }}</td>
+        <td>{{ v.voided_at or '-' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+{% endblock %}

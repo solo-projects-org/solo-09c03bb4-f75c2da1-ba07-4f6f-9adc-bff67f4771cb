@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}任务列表 · 人声标注校对{% endblock %}
+{% block content %}
+<section class="card">
+  <h2>新建校对任务</h2>
+  <p class="muted">填写一段录音的毫秒时长，并分别上传两名标注员 A、B 的 CSV。
+    CSV 每行：<code>start_ms,end_ms,label</code>，label 为「有人声」或「无人声」，允许首行表头。</p>
+  <form method="post" action="{{ url_for('main.new_job') }}" enctype="multipart/form-data" class="grid-form">
+    <label>录音名称
+      <input type="text" name="name" placeholder="例如 meeting_001.wav">
+    </label>
+    <label>录音时长（毫秒）
+      <input type="number" name="duration_ms" min="1" step="1" required>
+    </label>
+    <label>标注员 A 的 CSV
+      <input type="file" name="csv_a" accept=".csv,text/csv" required>
+    </label>
+    <label>标注员 B 的 CSV
+      <input type="file" name="csv_b" accept=".csv,text/csv" required>
+    </label>
+    <button type="submit" class="btn btn-primary">创建任务并对齐时间轴</button>
+  </form>
+  <form method="post" action="{{ url_for('main.create_demo') }}" class="demo-form">
+    <button type="submit" class="btn btn-ghost">载入内置示例数据（10000ms，含一致/分歧/缺标）</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>任务列表</h2>
+  {% if not jobs %}
+    <p class="muted">还没有任务。</p>
+  {% else %}
+  <table class="table">
+    <thead>
+      <tr>
+        <th>#</th><th>名称</th><th>时长</th><th>版本 A/B</th>
+        <th>切片</th><th>一致</th><th>分歧（待裁）</th><th>缺标</th>
+        <th>有效/作废裁决</th><th>金标</th><th></th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for item in jobs %}
+      {% set j = item.row %}
+      <tr>
+        <td>{{ j.id }}</td>
+        <td>{{ j.name }}</td>
+        <td>{{ j.duration_ms }} ms</td>
+        <td>{{ j.version_a }} / {{ j.version_b }}</td>
+        <td>{{ item.total }}</td>
+        <td>{{ item.agreed }}</td>
+        <td>{{ item.conflict }}（{{ item.pending_conflict }}）</td>
+        <td>{{ item.missing }}</td>
+        <td>{{ j.active_adj }} / {{ j.void_adj }}</td>
+        <td>
+          {% if item.ready %}
+            <span class="badge badge-ok">可下载</span>
+          {% else %}
+            <span class="badge badge-no">未就绪</span>
+          {% endif %}
+        </td>
+        <td><a class="btn btn-small" href="{{ url_for('main.job_detail', job_id=j.id) }}">打开校对页</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+{% endblock %}
